@@ -1,25 +1,61 @@
-# Deploy the website!
+# Uploads the website to the web server over SFTP.
+#
+# It runs when a pull request is merged into main, and it can be started by
+# hand from the Actions page ("Run workflow").
+#
+# Repository secrets it uses:
+#   FTP_SERVER      the server's host name, iad1-shared-e1-19.dreamhost.com
+#   FTP_USERNAME    an SFTP user of that server
+#   FTP_PASSWORD    that user's password
+#   FTP_SERVER_DIR  the website's folder on the server, relative to the user's
+#                   home folder (or a full path starting with /)
 name: Deploy website on push to main
 
-# Controls when the workflow will run
 on:
   pull_request:
     types: [ closed ]
     branches: [ main ]
-    
+  workflow_dispatch:
+
 jobs:
   web-deploy:
     name: Deploy
-    if: github.event.pull_request.merged == true
+    if: github.event_name == 'workflow_dispatch' || github.event.pull_request.merged == true
     runs-on: ubuntu-latest
     steps:
     - name: Get latest code
-      uses: actions/checkout@v2
-    
-    - name: Sync files over FTP
-      uses: SamKirkland/FTP-Deploy-Action@4.3.0
-      with:
-        server: ${{ secrets.ftp_server }}
-        username: ${{ secrets.ftp_username }}
-        password: ${{ secrets.ftp_password }}
-        server-dir: ${{ secrets.ftp_server_dir }}
+      uses: actions/checkout@v4
+
+    - name: Install lftp
+      run: sudo apt-get update -qq && sudo apt-get install -y -qq lftp
+
+    # The server's public key. The upload stops if the server presents another
+    # key. If DreamHost moves the site to another server, replace this line
+    # with the output of: ssh-keyscan -t ed25519 <server>
+    - name: Add the server's host key
+      run: |
+        mkdir -p ~/.ssh
+        echo "iad1-shared-e1-19.dreamhost.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAICcPnhNvzWWGzlizMy5PXXkK0dpVfFWTdJLJ1G6v/VkU" >> ~/.ssh/known_hosts
+
+    # First command: upload every file except the docs folder. Files that are
+    # on the server and not in the repository are left there.
+    # Second command: make the server's docs folder equal to the repository's,
+    # which also deletes pages that the documentation no longer has.
+    - name: Sync files over SFTP
+      env:
+        LFTP_PASSWORD: ${{ secrets.ftp_password }}
+        FTP_SERVER: ${{ secrets.ftp_server }}
+        FTP_USERNAME: ${{ secrets.ftp_username }}
+        FTP_SERVER_DIR: ${{ secrets.ftp_server_dir }}
+      run: |
+        DIR="${FTP_SERVER_DIR%/}"
+        if [ -z "$DIR" ]; then echo "The secret FTP_SERVER_DIR is empty"; exit 1; fi
+        lftp --env-password -u "$FTP_USERNAME" "sftp://$FTP_SERVER" -e "
+          set cmd:fail-exit yes;
+          set net:max-retries 2;
+          set net:timeout 30;
+          set sftp:auto-confirm no;
+          set sftp:connect-program 'ssh -a -x -o StrictHostKeyChecking=yes';
+          mirror --reverse --parallel=4 --exclude '^\.git/' --exclude '^\.github/' --exclude '^docs/' --exclude '\.DS_Store$' . '$DIR';
+          mirror --reverse --delete --parallel=4 --exclude '\.DS_Store$' docs '$DIR/docs';
+          bye"
